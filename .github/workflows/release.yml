@@ -92,8 +92,9 @@ jobs:
           - **macOS（Apple Silicon M 系列 & Intel 通用）**：下载 `UUAutoPaste-*-macos-universal.zip` 解压得到 `UUAutoPaste.app`。首次运行如遇未公证提示，可在终端执行 `xattr -cr UUAutoPaste.app` 或右键点击「打开」，并在「系统设置 → 隐私与安全性 → 辅助功能」中授权。
           EOF
 
+          mapfile -t ASSETS < <(find release-assets -type f)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" release-assets/* --title "UUAutoPaste $TAG" --notes-file release-notes.md
+            gh release create "$TAG" "${ASSETS[@]}" --title "UUAutoPaste $TAG" --notes-file release-notes.md
           fi
