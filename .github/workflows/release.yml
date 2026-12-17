@@ -1,0 +1,99 @@
+name: Build & Release (Windows + macOS)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v1.2.0" }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build and Package Windows x64
+        shell: powershell
+        run: |
+          .\package.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            UUAutoPaste.exe
+            dist/UUAutoPaste-*-win-x64.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: ver
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=v1.2.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and Package macOS Universal (.app)
+        run: |
+          chmod +x mac/build.sh
+          ./mac/build.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/UUAutoPaste-*-macos-universal.zip
+
+  release:
+    needs: [ build-windows, build-macos ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cat <<'EOF' > release-notes.md
+          ## UUAutoPaste (Windows + macOS)
+
+          跨平台原生轻量助手（Windows + macOS Universal 通用版）：
+          - **UU远程语音自动粘贴**：在 UU远程窗口内语音输入后，自动等待剪贴板同步并发送粘贴快捷键上屏。
+          - **鼠标中键映射语音键（全局可用）**：按压鼠标中键映射为右 Alt / 右 Ctrl（macOS 支持右 Option / 右 Control / 右 Command）。
+          - **游戏前台自动避让**：玩游戏时自动临时禁用中键映射；切回桌面、浏览器、微信或 UU远程时自动恢复。
+          - **现代高分屏 UI**：点击托盘/状态栏绿色 `UU` 图标即可唤出主控制面板。
+
+          ### 下载说明
+          - **Windows**：下载 `UUAutoPaste-*-win-x64.zip` 解压运行，或直接下载 `UUAutoPaste.exe`。
+          - **macOS（Apple Silicon M 系列 & Intel 通用）**：下载 `UUAutoPaste-*-macos-universal.zip` 解压得到 `UUAutoPaste.app`。首次运行如遇未公证提示，可在终端执行 `xattr -cr UUAutoPaste.app` 或右键点击「打开」，并在「系统设置 → 隐私与安全性 → 辅助功能」中授权。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "UUAutoPaste $TAG" --notes-file release-notes.md
+          fi
