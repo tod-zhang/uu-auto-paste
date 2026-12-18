@@ -19,7 +19,7 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $v = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v1.2.0" }
+          $v = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v1.3.1" }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Build and Package Windows x64
@@ -46,7 +46,7 @@ jobs:
           if [ "${{ github.ref_type }}" = "tag" ]; then
             echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=v1.2.0" >> "$GITHUB_OUTPUT"
+            echo "version=v1.3.1" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build and Package macOS Universal (.app)
@@ -83,7 +83,8 @@ jobs:
 
           跨平台原生轻量助手（Windows + macOS Universal 通用版）：
           - **UU远程语音自动粘贴**：在 UU远程窗口内语音输入后，自动等待剪贴板同步并发送粘贴快捷键上屏。
-          - **鼠标中键映射语音键（全局可用）**：按压鼠标中键映射为右 Alt / 右 Ctrl（macOS 支持右 Option / 右 Control / 右 Command）。
+          - **本机截图防覆写保护（Windows）**：缓存本机截图，防止 UU远程剪贴板同步破坏图片格式导致本机 `Ctrl + V` 贴不出图。
+          - **鼠标中键映射语音键（全局可用）**：按压鼠标中键映射为右 Alt / 右 Ctrl（macOS 支持右 Option / 右 Control / 右 Command），独立高优先级钩子线程 + 自愈守护防止系统静默卸钩。
           - **游戏前台自动避让**：玩游戏时自动临时禁用中键映射；切回桌面、浏览器、微信或 UU远程时自动恢复。
           - **现代高分屏 UI**：点击托盘/状态栏绿色 `UU` 图标即可唤出主控制面板。
 
