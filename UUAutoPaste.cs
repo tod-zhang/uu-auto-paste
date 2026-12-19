@@ -440,7 +440,7 @@ namespace UUAutoPaste
 
     public class TrayAppContext : ApplicationContext
     {
-        public const string AppVersion = "v1.3.3";
+        public const string AppVersion = "v1.3.4";
         private const string TargetProcessName = "GameViewer";
         private const string RunRegKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunRegValueName = "UUAutoPaste";
@@ -465,7 +465,11 @@ namespace UUAutoPaste
 
         // Middle-button remap state (shared between UI thread and dedicated hook thread)
         private int _middleRemappedDown = 0; // 0 = up, 1 = down (Interlocked)
+        private int _middlePressGeneration = 0; // incremented on every WM_MBUTTONDOWN (Interlocked)
+        private volatile int _middleDownTick = 0;
         private volatile int _activeRemappedKey = (int)MiddleKeyTarget.RightAlt;
+        private System.Windows.Forms.Timer _rawMiddleUpGraceTimer;
+        private int _rawMiddleUpGen = 0;
         private volatile bool _middleKeyEnabled = true;
         private volatile int _middleKeyTargetVal = (int)MiddleKeyTarget.RightAlt;
         private volatile bool _disableInGame = true;
@@ -494,6 +498,7 @@ namespace UUAutoPaste
         private volatile int _physicalRAltReleasedTick = 0;
         private volatile int _lastPhysicalRCtrlDownTick = 0;
         private volatile int _physicalRCtrlReleasedTick = 0;
+        private volatile int _lastPhysicalLCtrlDownTick = 0;
         private int _lastAutoReleaseRAltTick = 0;
         private int _lastAutoReleaseRCtrlTick = 0;
 
@@ -640,11 +645,14 @@ namespace UUAutoPaste
             _screenshotCaptureRetryTimer = new System.Windows.Forms.Timer { Interval = 80 };
             _screenshotCaptureRetryTimer.Tick += OnScreenshotCaptureRetryTick;
 
+            _rawMiddleUpGraceTimer = new System.Windows.Forms.Timer { Interval = 60 };
+            _rawMiddleUpGraceTimer.Tick += OnRawMiddleUpGraceTick;
+
             _fgPollTimer = new System.Windows.Forms.Timer { Interval = 150 };
             _fgPollTimer.Tick += OnForegroundPollTick;
             _fgPollTimer.Start();
 
-            _listenerForm = new ListenerForm(OnClipboardUpdate);
+            _listenerForm = new ListenerForm(OnClipboardUpdate, OnRawMiddleButtonUp);
             _lastSeqNum = NativeMethods.GetClipboardSequenceNumber();
 
             _mainForm = new MainForm(this, _activeIcon);
@@ -870,6 +878,11 @@ namespace UUAutoPaste
                 _screenshotCaptureRetryTimer.Stop();
                 _screenshotCaptureRetryTimer.Dispose();
             }
+            if (_rawMiddleUpGraceTimer != null)
+            {
+                _rawMiddleUpGraceTimer.Stop();
+                _rawMiddleUpGraceTimer.Dispose();
+            }
             _fgPollTimer.Stop();
             _fgPollTimer.Dispose();
             StopHookThread();
@@ -945,11 +958,51 @@ namespace UUAutoPaste
             CheckHookWatchdog();
         }
 
+        private void OnRawMiddleButtonUp()
+        {
+            // Raw Input (RIDEV_INPUTSINK) receives physical middle-button release even if WH_MOUSE_LL missed it
+            // (e.g. due to GameViewer hook preemption, elevated window/UIPI, or transient hook timeout).
+            if (Volatile.Read(ref _middleRemappedDown) != 1) return;
+
+            _rawMiddleUpGen = Volatile.Read(ref _middlePressGeneration);
+            _rawMiddleUpGraceTimer.Stop();
+            _rawMiddleUpGraceTimer.Start();
+        }
+
+        private void OnRawMiddleUpGraceTick(object sender, EventArgs e)
+        {
+            _rawMiddleUpGraceTimer.Stop();
+            if (Volatile.Read(ref _middleRemappedDown) != 1) return;
+            if (Volatile.Read(ref _middlePressGeneration) != _rawMiddleUpGen) return;
+
+            if (Interlocked.Exchange(ref _middleRemappedDown, 0) == 1)
+            {
+                var target = (MiddleKeyTarget)_activeRemappedKey;
+                EnqueueMappedKey(target, true);
+                Log("[防卡键] RawInput 捕获到中键松开（钩子漏报），已立即释放 " + FormatKeyName(target));
+            }
+        }
+
         private void CheckStuckRightModifiers(bool justLeftGameViewer)
         {
-            if (_middleRemappedDown != 0) return;
-
             int now = Environment.TickCount;
+
+            // Safety timeout: if middle-button remap stays latched down > 65s (e.g. Bluetooth mouse dropped UP packet)
+            if (Volatile.Read(ref _middleRemappedDown) == 1)
+            {
+                int downTick = _middleDownTick;
+                if (downTick != 0 && unchecked((uint)(now - downTick)) > 65000)
+                {
+                    if (Interlocked.Exchange(ref _middleRemappedDown, 0) == 1)
+                    {
+                        var target = (MiddleKeyTarget)_activeRemappedKey;
+                        EnqueueMappedKey(target, true);
+                        Log("[防卡键] 中键按住状态超时 (65s)，已自动释放 " + FormatKeyName(target));
+                    }
+                }
+                return;
+            }
+
             CheckSingleStuckRightModifier(
                 MiddleKeyTarget.RightAlt,
                 NativeMethods.VK_RMENU,
@@ -1328,6 +1381,10 @@ namespace UUAutoPaste
                             _physicalRCtrlReleasedTick = now == 0 ? 1 : now;
                         }
                     }
+                    else if (vkCode == NativeMethods.VK_LCONTROL && isKeyDown)
+                    {
+                        _lastPhysicalLCtrlDownTick = Environment.TickCount;
+                    }
 
                     if (!isKeyDown)
                     {
@@ -1435,6 +1492,8 @@ namespace UUAutoPaste
                     {
                         int target = _middleKeyTargetVal;
                         _activeRemappedKey = target;
+                        _middleDownTick = Environment.TickCount;
+                        Interlocked.Increment(ref _middlePressGeneration);
                         Interlocked.Exchange(ref _middleRemappedDown, 1);
                         EnqueueMappedKey((MiddleKeyTarget)target, false);
                         return (IntPtr)1; // swallow middle mouse down
@@ -1573,6 +1632,7 @@ namespace UUAutoPaste
                 }
 
                 bool ok = SendCtrlV();
+                EnsureLeftCtrlReleasedAfterSendCtrlV();
                 int err = ok ? 0 : Marshal.GetLastWin32Error();
                 try
                 {
@@ -1603,6 +1663,25 @@ namespace UUAutoPaste
                    (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0 ||
                    (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0 ||
                    (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0;
+        }
+
+        private void EnsureLeftCtrlReleasedAfterSendCtrlV()
+        {
+            Thread.Sleep(45);
+            int now = Environment.TickCount;
+            int lastPhysLCtrl = _lastPhysicalLCtrlDownTick;
+            bool physHeldRecently = lastPhysLCtrl != 0 && unchecked((uint)(now - lastPhysLCtrl)) < 1500;
+            if (!physHeldRecently && (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LCONTROL) & 0x8000) != 0)
+            {
+                var ctrlUp = CreateKeyInput(NativeMethods.VK_LCONTROL, 0x1D, true);
+                NativeMethods.SendInput(1, new[] { ctrlUp }, Marshal.SizeOf(typeof(NativeMethods.INPUT)));
+                try
+                {
+                    _listenerForm.BeginInvoke(new Action(() =>
+                        Log("[防卡键] 自动粘贴后检测到 左 Ctrl 未释放，已自动补发抬起")));
+                }
+                catch { }
+            }
         }
 
         private static bool SendCtrlV()
@@ -1863,7 +1942,7 @@ namespace UUAutoPaste
             }
         }
 
-        private static void SendPasteAfterRestore()
+        private void SendPasteAfterRestore()
         {
             // Wait up to 120ms for a normal fast Ctrl+V release; if user released Ctrl, send an atomic Ctrl+V.
             // If user deliberately keeps holding Ctrl beyond 120ms, Ctrl is firmly held so send V only.
@@ -1882,6 +1961,7 @@ namespace UUAutoPaste
             else
             {
                 SendCtrlV();
+                EnsureLeftCtrlReleasedAfterSendCtrlV();
             }
         }
 
@@ -3061,21 +3141,41 @@ namespace UUAutoPaste
         }
     }
 
-    // ==================== Hidden Clipboard Listener ====================
+    // ==================== Hidden Clipboard & Raw Input Listener ====================
 
     public class ListenerForm : Form
     {
         private readonly Action _onClipboardUpdate;
+        private readonly Action _onRawMiddleButtonUp;
+        private static readonly int RawHeaderSize = Marshal.SizeOf(typeof(NativeMethods.RAWINPUTHEADER));
 
-        public ListenerForm(Action onClipboardUpdate)
+        public ListenerForm(Action onClipboardUpdate, Action onRawMiddleButtonUp)
         {
             _onClipboardUpdate = onClipboardUpdate;
+            _onRawMiddleButtonUp = onRawMiddleButtonUp;
             ShowInTaskbar = false;
             WindowState = FormWindowState.Minimized;
             Opacity = 0;
             FormBorderStyle = FormBorderStyle.None;
             CreateHandle();
             NativeMethods.AddClipboardFormatListener(Handle);
+            RegisterRawMouseInput();
+        }
+
+        private void RegisterRawMouseInput()
+        {
+            try
+            {
+                var rid = new NativeMethods.RAWINPUTDEVICE
+                {
+                    usUsagePage = 0x01, // Generic Desktop Controls
+                    usUsage = 0x02,     // Mouse
+                    dwFlags = NativeMethods.RIDEV_INPUTSINK,
+                    hwndTarget = Handle
+                };
+                NativeMethods.RegisterRawInputDevices(new[] { rid }, 1, (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTDEVICE)));
+            }
+            catch { }
         }
 
         protected override void WndProc(ref Message m)
@@ -3084,7 +3184,36 @@ namespace UUAutoPaste
             {
                 if (_onClipboardUpdate != null) _onClipboardUpdate();
             }
+            else if (m.Msg == NativeMethods.WM_INPUT)
+            {
+                HandleRawInput(m.LParam);
+            }
             base.WndProc(ref m);
+        }
+
+        private void HandleRawInput(IntPtr hRawInput)
+        {
+            try
+            {
+                uint dwSize = 0;
+                NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, IntPtr.Zero, ref dwSize, (uint)RawHeaderSize);
+                if (dwSize == 0 || dwSize > 512) return;
+
+                byte[] buf = new byte[dwSize];
+                uint read = NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, buf, ref dwSize, (uint)RawHeaderSize);
+                if (read < (uint)(RawHeaderSize + 6)) return;
+
+                uint dwType = BitConverter.ToUInt32(buf, 0);
+                if (dwType == NativeMethods.RIM_TYPEMOUSE)
+                {
+                    ushort btnFlags = BitConverter.ToUInt16(buf, RawHeaderSize + 4);
+                    if ((btnFlags & NativeMethods.RI_MOUSE_MIDDLE_BUTTON_UP) != 0)
+                    {
+                        if (_onRawMiddleButtonUp != null) _onRawMiddleButtonUp();
+                    }
+                }
+            }
+            catch { }
         }
 
         protected override void Dispose(bool disposing)
@@ -3099,6 +3228,11 @@ namespace UUAutoPaste
     internal static class NativeMethods
     {
         public const int WM_CLIPBOARDUPDATE = 0x031D;
+        public const int WM_INPUT = 0x00FF;
+        public const uint RIDEV_INPUTSINK = 0x00000100;
+        public const uint RID_INPUT = 0x10000003;
+        public const uint RIM_TYPEMOUSE = 0;
+        public const ushort RI_MOUSE_MIDDLE_BUTTON_UP = 0x0020;
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
         public const int WM_KEYDOWN = 0x0100;
@@ -3146,6 +3280,16 @@ namespace UUAutoPaste
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, [Out] byte[] pData, ref uint pcbSize, uint cbSizeHeader);
 
         [DllImport("user32.dll")]
         public static extern uint GetClipboardSequenceNumber();
@@ -3261,6 +3405,24 @@ namespace UUAutoPaste
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTDEVICE
+        {
+            public ushort usUsagePage;
+            public ushort usUsage;
+            public uint dwFlags;
+            public IntPtr hwndTarget;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTHEADER
+        {
+            public uint dwType;
+            public uint dwSize;
+            public IntPtr hDevice;
+            public IntPtr wParam;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT
