@@ -440,7 +440,7 @@ namespace UUAutoPaste
 
     public class TrayAppContext : ApplicationContext
     {
-        public const string AppVersion = "v1.3.1";
+        public const string AppVersion = "v1.3.3";
         private const string TargetProcessName = "GameViewer";
         private const string RunRegKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunRegValueName = "UUAutoPaste";
@@ -471,11 +471,31 @@ namespace UUAutoPaste
         private volatile bool _disableInGame = true;
         private HashSet<string> _customGameSet;
         private IntPtr _lastCheckedFgHwnd = IntPtr.Zero;
+        private volatile uint _gameViewerPid = 0;
         private volatile bool _foregroundIsGame = false;
         private volatile bool _foregroundIsGameViewer = false;
         private string _foregroundGameProc = "";
         private string _foregroundGameReason = "";
         private System.Windows.Forms.Timer _fgPollTimer;
+
+        // Async key-injection worker (prevents synchronous SendInput re-entrancy inside WH_MOUSE_LL)
+        private struct KeyInjectItem
+        {
+            public MiddleKeyTarget Target;
+            public bool KeyUp;
+        }
+        private readonly Queue<KeyInjectItem> _keyInjectQueue = new Queue<KeyInjectItem>();
+        private readonly object _keyInjectLock = new object();
+        private readonly AutoResetEvent _keyInjectSignal = new AutoResetEvent(false);
+        private Thread _keyInjectThread;
+
+        // Stuck Right-Alt / Right-Ctrl auto-release guard state
+        private volatile int _lastPhysicalRAltDownTick = 0;
+        private volatile int _physicalRAltReleasedTick = 0;
+        private volatile int _lastPhysicalRCtrlDownTick = 0;
+        private volatile int _physicalRCtrlReleasedTick = 0;
+        private int _lastAutoReleaseRAltTick = 0;
+        private int _lastAutoReleaseRCtrlTick = 0;
 
         // Clipboard auto-paste state
         private uint _lastSeqNum = 0;
@@ -492,10 +512,15 @@ namespace UUAutoPaste
         private byte[] _cachedPngBytes = null;
         private long _cachedImageTick = 0;
         private string _cachedImageSource = "";
-        private bool _corruptedByGameViewer = false;
+        private volatile bool _hasCachedImage = false;
+        private volatile bool _protectLocalScreenshot = true;
+        private volatile bool _corruptedByGameViewer = false;
         private bool _selfWritingClipboard = false;
         private volatile bool _restoringPaste = false;
         private volatile bool _screenshotNeedsRestoreOnLocalPaste = false;
+        private System.Windows.Forms.Timer _screenshotCaptureRetryTimer;
+        private int _screenshotCaptureRetriesLeft = 0;
+        private string _screenshotRetrySource = "";
         private readonly uint _cfFileGroupDescriptorW;
         private readonly uint _cfFileContents;
         private readonly uint _cfPng;
@@ -514,6 +539,7 @@ namespace UUAutoPaste
         private NativeMethods.POINT _lastWatchCursorPos;
         private int _lastWatchCheckTick = 0;
         private int _missedMouseMoveChecks = 0;
+        private int _missedKbHookChecks = 0;
         private int _lastHookReinstallTick = 0;
 
         private EventWaitHandle _showEvent;
@@ -541,6 +567,7 @@ namespace UUAutoPaste
             _middleKeyEnabled = _config.MiddleKeyEnabled;
             _middleKeyTargetVal = (int)_config.MiddleKeyTarget;
             _disableInGame = _config.DisableInGame;
+            _protectLocalScreenshot = _config.ProtectLocalScreenshot;
             _customGameSet = _config.GetCustomGameSet();
             _cfFileGroupDescriptorW = NativeMethods.RegisterClipboardFormat("FileGroupDescriptorW");
             _cfFileContents = NativeMethods.RegisterClipboardFormat("FileContents");
@@ -610,6 +637,9 @@ namespace UUAutoPaste
             _pasteTimer = new System.Windows.Forms.Timer();
             _pasteTimer.Tick += OnPasteTimerTick;
 
+            _screenshotCaptureRetryTimer = new System.Windows.Forms.Timer { Interval = 80 };
+            _screenshotCaptureRetryTimer.Tick += OnScreenshotCaptureRetryTick;
+
             _fgPollTimer = new System.Windows.Forms.Timer { Interval = 150 };
             _fgPollTimer.Tick += OnForegroundPollTick;
             _fgPollTimer.Start();
@@ -624,6 +654,7 @@ namespace UUAutoPaste
             _lastMouseHookTick = Environment.TickCount;
             _lastKbHookTick = Environment.TickCount;
 
+            StartKeyInjectThread();
             StartHookThread();
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
@@ -719,6 +750,7 @@ namespace UUAutoPaste
         {
             if (_config.ProtectLocalScreenshot == protect) return;
             _config.ProtectLocalScreenshot = protect;
+            _protectLocalScreenshot = protect;
             _config.Save();
             _toggleScreenshotProtectItem.Checked = protect;
             if (!protect) ClearCachedScreenshot();
@@ -828,15 +860,22 @@ namespace UUAutoPaste
             _exiting = true;
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-            ReleaseRemappedKeyIfDown();
+            ReleaseRemappedKeyIfDown(true);
             ClearCachedScreenshot();
             try { if (_showEvent != null) _showEvent.Set(); } catch { }
             _pasteTimer.Stop();
             _pasteTimer.Dispose();
+            if (_screenshotCaptureRetryTimer != null)
+            {
+                _screenshotCaptureRetryTimer.Stop();
+                _screenshotCaptureRetryTimer.Dispose();
+            }
             _fgPollTimer.Stop();
             _fgPollTimer.Dispose();
             StopHookThread();
+            StopKeyInjectThread();
             if (_hookThreadReady != null) _hookThreadReady.Dispose();
+            if (_keyInjectSignal != null) _keyInjectSignal.Dispose();
             if (_mainForm != null && !_mainForm.IsDisposed)
             {
                 _mainForm.AllowRealClose = true;
@@ -857,45 +896,165 @@ namespace UUAutoPaste
 
         private void OnForegroundPollTick(object sender, EventArgs e)
         {
-            CheckHookWatchdog();
-
             IntPtr fg = NativeMethods.GetForegroundWindow();
-            if (fg == _lastCheckedFgHwnd) return;
-            _lastCheckedFgHwnd = fg;
+            bool justLeftGameViewer = false;
 
-            string proc;
-            string reason;
-            bool isGame = GameDetector.IsForegroundGame(fg, _customGameSet, out proc, out reason);
-
-            _foregroundIsGameViewer = string.Equals(proc, TargetProcessName, StringComparison.OrdinalIgnoreCase);
-
-            bool changed = (isGame != _foregroundIsGame) || (isGame && proc != _foregroundGameProc);
-            _foregroundIsGame = isGame;
-            _foregroundGameProc = isGame ? proc : "";
-            _foregroundGameReason = isGame ? reason : "";
-
-            RefreshScreenshotRestoreFlag();
-
-            if (changed && _config.MiddleKeyEnabled && _config.DisableInGame)
+            if (fg != _lastCheckedFgHwnd)
             {
-                if (isGame)
+                _lastCheckedFgHwnd = fg;
+
+                string proc;
+                string reason;
+                bool isGame = GameDetector.IsForegroundGame(fg, _customGameSet, out proc, out reason);
+
+                bool wasGv = _foregroundIsGameViewer;
+                bool isGv = string.Equals(proc, TargetProcessName, StringComparison.OrdinalIgnoreCase);
+                _foregroundIsGameViewer = isGv;
+                justLeftGameViewer = (wasGv && !isGv);
+
+                if (isGv && fg != IntPtr.Zero)
                 {
-                    ReleaseRemappedKeyIfDown();
-                    Log("[游戏避让] 切入游戏 (" + proc + " · " + reason + ")，鼠标中键映射已临时禁用");
+                    uint pid;
+                    NativeMethods.GetWindowThreadProcessId(fg, out pid);
+                    if (pid != 0) _gameViewerPid = pid;
                 }
-                else
+
+                bool changed = (isGame != _foregroundIsGame) || (isGame && proc != _foregroundGameProc);
+                _foregroundIsGame = isGame;
+                _foregroundGameProc = isGame ? proc : "";
+                _foregroundGameReason = isGame ? reason : "";
+
+                RefreshScreenshotRestoreFlag();
+
+                if (changed && _config.MiddleKeyEnabled && _config.DisableInGame)
                 {
-                    Log("[游戏避让] 切回桌面/应用 (" + (string.IsNullOrEmpty(proc) ? "桌面" : proc) + ")，鼠标中键映射已恢复");
+                    if (isGame)
+                    {
+                        ReleaseRemappedKeyIfDown();
+                        Log("[游戏避让] 切入游戏 (" + proc + " · " + reason + ")，鼠标中键映射已临时禁用");
+                    }
+                    else
+                    {
+                        Log("[游戏避让] 切回桌面/应用 (" + (string.IsNullOrEmpty(proc) ? "桌面" : proc) + ")，鼠标中键映射已恢复");
+                    }
+                    _mainForm.SyncState();
                 }
-                _mainForm.SyncState();
+            }
+
+            CheckStuckRightModifiers(justLeftGameViewer);
+            CheckHookWatchdog();
+        }
+
+        private void CheckStuckRightModifiers(bool justLeftGameViewer)
+        {
+            if (_middleRemappedDown != 0) return;
+
+            int now = Environment.TickCount;
+            CheckSingleStuckRightModifier(
+                MiddleKeyTarget.RightAlt,
+                NativeMethods.VK_RMENU,
+                _lastPhysicalRAltDownTick,
+                _physicalRAltReleasedTick,
+                ref _lastAutoReleaseRAltTick,
+                justLeftGameViewer,
+                now);
+
+            CheckSingleStuckRightModifier(
+                MiddleKeyTarget.RightCtrl,
+                NativeMethods.VK_RCONTROL,
+                _lastPhysicalRCtrlDownTick,
+                _physicalRCtrlReleasedTick,
+                ref _lastAutoReleaseRCtrlTick,
+                justLeftGameViewer,
+                now);
+        }
+
+        private void CheckSingleStuckRightModifier(
+            MiddleKeyTarget target,
+            ushort vk,
+            int lastPhysDownTick,
+            int physReleasedTick,
+            ref int lastAutoReleaseTick,
+            bool justLeftGameViewer,
+            int now)
+        {
+            bool isDown = (NativeMethods.GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (!isDown) return;
+
+            if (lastAutoReleaseTick != 0 && unchecked((uint)(now - lastAutoReleaseTick)) < 2000)
+            {
+                return;
+            }
+
+            bool physReleaseSwallowed = physReleasedTick != 0 &&
+                                        unchecked((uint)(now - physReleasedTick)) >= 120 &&
+                                        unchecked((uint)(now - physReleasedTick)) < 5000;
+
+            uint sincePhysDown = lastPhysDownTick == 0 ? uint.MaxValue : unchecked((uint)(now - lastPhysDownTick));
+            bool noRecentPhysRepeat = sincePhysDown >= 1500;
+            bool stuckAfterLeavingGv = justLeftGameViewer && sincePhysDown >= 400;
+
+            if (physReleaseSwallowed || noRecentPhysRepeat || stuckAfterLeavingGv)
+            {
+                lastAutoReleaseTick = now;
+                if (target == MiddleKeyTarget.RightAlt) _physicalRAltReleasedTick = 0;
+                else _physicalRCtrlReleasedTick = 0;
+
+                EnqueueMappedKey(target, true);
+                string cause = physReleaseSwallowed ? "抬起事件被吞"
+                    : (stuckAfterLeavingGv ? "切出 UU远程后未释放" : "异常卡在按下状态");
+                Log("[防卡键] 检测到 " + FormatKeyName(target) + " " + cause + "，已自动补发抬起");
             }
         }
 
         private void CheckHookWatchdog()
         {
             int now = Environment.TickCount;
+
+            // Fast check (every 150ms tick): detect dead keyboard hook when physical modifier is held
+            if (_middleRemappedDown == 0 && IsAnyModifierHeld())
+            {
+                uint sinceKbHook = unchecked((uint)(now - _lastKbHookTick));
+                if (sinceKbHook > 2500)
+                {
+                    _missedKbHookChecks++;
+                    uint sinceReinstall = unchecked((uint)(now - _lastHookReinstallTick));
+                    if (_missedKbHookChecks >= 3 && (_lastHookReinstallTick == 0 || sinceReinstall > 8000))
+                    {
+                        _missedKbHookChecks = 0;
+                        RequestHookReinstall("检测到键盘钩子无响应，自动重建恢复");
+                        return;
+                    }
+                }
+                else
+                {
+                    _missedKbHookChecks = 0;
+                }
+            }
+            else
+            {
+                _missedKbHookChecks = 0;
+            }
+
             if (unchecked((uint)(now - _lastWatchCheckTick)) < 2000) return;
             _lastWatchCheckTick = now;
+
+            if (_hookThread == null || !_hookThread.IsAlive)
+            {
+                Log("[钩子守护] 钩子线程已退出，正在重新启动");
+                StartHookThread();
+                return;
+            }
+
+            if (_kbHookId == IntPtr.Zero || _mouseHookId == IntPtr.Zero)
+            {
+                uint sinceReinstall = unchecked((uint)(now - _lastHookReinstallTick));
+                if (_lastHookReinstallTick == 0 || sinceReinstall > 8000)
+                {
+                    RequestHookReinstall("检测到钩子句柄失效，自动重建恢复");
+                }
+                return;
+            }
 
             NativeMethods.POINT pt;
             if (!NativeMethods.GetCursorPos(out pt)) return;
@@ -944,6 +1103,87 @@ namespace UUAutoPaste
                     _listenerForm.BeginInvoke(new Action(() => RequestHookReinstall("系统休眠唤醒")));
                 }
                 catch { }
+            }
+        }
+
+        // ---------- Async Ordered Key-Injection Worker ----------
+
+        private void StartKeyInjectThread()
+        {
+            _keyInjectThread = new Thread(KeyInjectThreadMain)
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal,
+                Name = "UUAutoPaste.KeyInjectThread"
+            };
+            _keyInjectThread.Start();
+        }
+
+        private void StopKeyInjectThread()
+        {
+            try { _keyInjectSignal.Set(); } catch { }
+            if (_keyInjectThread != null && _keyInjectThread.IsAlive)
+            {
+                _keyInjectThread.Join(1000);
+            }
+            _keyInjectThread = null;
+        }
+
+        private void EnqueueMappedKey(MiddleKeyTarget target, bool keyUp)
+        {
+            lock (_keyInjectLock)
+            {
+                _keyInjectQueue.Enqueue(new KeyInjectItem { Target = target, KeyUp = keyUp });
+            }
+            try { _keyInjectSignal.Set(); } catch { }
+        }
+
+        private void KeyInjectThreadMain()
+        {
+            while (!_exiting)
+            {
+                _keyInjectSignal.WaitOne(500);
+                while (!_exiting)
+                {
+                    KeyInjectItem item;
+                    lock (_keyInjectLock)
+                    {
+                        if (_keyInjectQueue.Count == 0) break;
+                        item = _keyInjectQueue.Dequeue();
+                    }
+                    SendMappedKey(item.Target, item.KeyUp);
+
+                    if (item.KeyUp && !_exiting)
+                    {
+                        Thread.Sleep(45);
+                        bool queueEmpty;
+                        lock (_keyInjectLock) { queueEmpty = (_keyInjectQueue.Count == 0); }
+
+                        if (queueEmpty && _middleRemappedDown == 0 && !_exiting)
+                        {
+                            ushort vk = (item.Target == MiddleKeyTarget.RightCtrl)
+                                ? NativeMethods.VK_RCONTROL
+                                : NativeMethods.VK_RMENU;
+                            int now = Environment.TickCount;
+                            int lastPhysDown = (item.Target == MiddleKeyTarget.RightCtrl)
+                                ? _lastPhysicalRCtrlDownTick
+                                : _lastPhysicalRAltDownTick;
+                            bool physHeldRecently = lastPhysDown != 0 && unchecked((uint)(now - lastPhysDown)) < 1500;
+
+                            if (!physHeldRecently && (NativeMethods.GetAsyncKeyState(vk) & 0x8000) != 0)
+                            {
+                                SendMappedKey(item.Target, true);
+                                try
+                                {
+                                    var t = item.Target;
+                                    _listenerForm.BeginInvoke(new Action(() =>
+                                        Log("[防卡键] 松开中键后检测到 " + FormatKeyName(t) + " 仍卡住，已自动补发抬起")));
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1006,6 +1246,7 @@ namespace UUAutoPaste
             {
                 if (msg.message == NativeMethods.WM_APP_REINSTALL_HOOKS)
                 {
+                    ReleaseRemappedKeyIfDown();
                     UninstallHooksOnCurrentThread();
                     InstallHooksOnCurrentThread();
                     continue;
@@ -1014,6 +1255,7 @@ namespace UUAutoPaste
                 NativeMethods.DispatchMessage(ref msg);
             }
 
+            ReleaseRemappedKeyIfDown();
             UninstallHooksOnCurrentThread();
         }
 
@@ -1047,53 +1289,133 @@ namespace UUAutoPaste
         private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             _lastKbHookTick = Environment.TickCount;
-            if (nCode >= 0 && (wParam == (IntPtr)NativeMethods.WM_KEYDOWN || wParam == (IntPtr)NativeMethods.WM_SYSKEYDOWN))
+            if (nCode >= 0)
             {
-                var kb = (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
-                if (kb.dwExtraInfo == SelfInjectedExtraInfo || (kb.flags & NativeMethods.LLKHF_INJECTED) != 0)
+                bool isKeyDown = (wParam == (IntPtr)NativeMethods.WM_KEYDOWN || wParam == (IntPtr)NativeMethods.WM_SYSKEYDOWN);
+                bool isKeyUp = (wParam == (IntPtr)NativeMethods.WM_KEYUP || wParam == (IntPtr)NativeMethods.WM_SYSKEYUP);
+                if (isKeyDown || isKeyUp)
                 {
-                    return NativeMethods.CallNextHookEx(_kbHookId, nCode, wParam, lParam);
-                }
+                    var kb = (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
+                    if (kb.dwExtraInfo == SelfInjectedExtraInfo || (kb.flags & NativeMethods.LLKHF_INJECTED) != 0)
+                    {
+                        return NativeMethods.CallNextHookEx(_kbHookId, nCode, wParam, lParam);
+                    }
 
-                uint vkCode = kb.vkCode;
-                if (vkCode == 0x43 || vkCode == 0x58)
-                {
-                    bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
-                    bool winDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0 ||
-                                   (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0;
-                    if (ctrlDown || winDown)
+                    uint vkCode = kb.vkCode;
+                    if (vkCode == NativeMethods.VK_RMENU)
                     {
                         int now = Environment.TickCount;
-                        _lastCopyCutTick = now;
-                        if (_foregroundIsGameViewer)
+                        if (isKeyDown)
                         {
-                            _lastCopyInGameViewerTick = now;
+                            _lastPhysicalRAltDownTick = now;
+                            _physicalRAltReleasedTick = 0;
+                        }
+                        else
+                        {
+                            _physicalRAltReleasedTick = now == 0 ? 1 : now;
                         }
                     }
-                }
-                else if (vkCode == NativeMethods.VK_V && _screenshotNeedsRestoreOnLocalPaste && !_foregroundIsGameViewer && !_restoringPaste)
-                {
-                    bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
-                    bool winDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0 ||
-                                   (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0;
-                    bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
-                    bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
-                    if (ctrlDown && !winDown && !altDown && !shiftDown)
+                    else if (vkCode == NativeMethods.VK_RCONTROL)
                     {
-                        _restoringPaste = true;
-                        try
+                        int now = Environment.TickCount;
+                        if (isKeyDown)
                         {
-                            _listenerForm.BeginInvoke(new Action(RestoreScreenshotAndPaste));
-                            return (IntPtr)1; // swallow this V keydown until image is restored
+                            _lastPhysicalRCtrlDownTick = now;
+                            _physicalRCtrlReleasedTick = 0;
                         }
-                        catch
+                        else
                         {
-                            _restoringPaste = false;
+                            _physicalRCtrlReleasedTick = now == 0 ? 1 : now;
+                        }
+                    }
+
+                    if (!isKeyDown)
+                    {
+                        return NativeMethods.CallNextHookEx(_kbHookId, nCode, wParam, lParam);
+                    }
+
+                    if (vkCode == 0x43 || vkCode == 0x58)
+                    {
+                        bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                        bool winDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0 ||
+                                       (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0;
+                        if (ctrlDown || winDown)
+                        {
+                            int now = Environment.TickCount;
+                            _lastCopyCutTick = now;
+                            if (_foregroundIsGameViewer)
+                            {
+                                _lastCopyInGameViewerTick = now;
+                            }
+                        }
+                    }
+                    else if (vkCode == NativeMethods.VK_V && _protectLocalScreenshot && _hasCachedImage && !_restoringPaste)
+                    {
+                        bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                        bool winDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0 ||
+                                       (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0;
+                        bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                        bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                        if (ctrlDown && !winDown && !altDown && !shiftDown && ShouldInterceptLocalPasteFromHook())
+                        {
+                            _restoringPaste = true;
+                            try
+                            {
+                                _listenerForm.BeginInvoke(new Action(RestoreScreenshotAndPaste));
+                                return (IntPtr)1; // swallow this V keydown until image is restored
+                            }
+                            catch
+                            {
+                                _restoringPaste = false;
+                            }
                         }
                     }
                 }
             }
             return NativeMethods.CallNextHookEx(_kbHookId, nCode, wParam, lParam);
+        }
+
+        private bool ShouldInterceptLocalPasteFromHook()
+        {
+            // Fast live check: if clipboard already has a valid standard image, text, or file drop, never intercept
+            if (HasAnyStandardImageFormat() ||
+                NativeMethods.IsClipboardFormatAvailable(NativeMethods.CF_UNICODETEXT) ||
+                NativeMethods.IsClipboardFormatAvailable(NativeMethods.CF_HDROP))
+            {
+                return false;
+            }
+
+            // Must look like GameViewer corruption (or empty/virtual-file overwrite)
+            bool looksCorrupted = _corruptedByGameViewer ||
+                                  _screenshotNeedsRestoreOnLocalPaste ||
+                                  HasGameViewerVirtualFileFormat() ||
+                                  NativeMethods.CountClipboardFormats() == 0;
+            if (!looksCorrupted) return false;
+
+            // Zero-latency foreground check (avoid 150ms polling lag right after switching out of UU Remote)
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            bool isFgGv;
+            if (fg == _lastCheckedFgHwnd)
+            {
+                isFgGv = _foregroundIsGameViewer;
+            }
+            else
+            {
+                uint fgPid = 0;
+                if (fg != IntPtr.Zero) NativeMethods.GetWindowThreadProcessId(fg, out fgPid);
+                if (fgPid != 0 && _gameViewerPid != 0 && fgPid == _gameViewerPid)
+                {
+                    isFgGv = true;
+                }
+                else
+                {
+                    string pName = GetProcessNameFromHwnd(fg);
+                    isFgGv = string.Equals(pName, TargetProcessName, StringComparison.OrdinalIgnoreCase);
+                    if (isFgGv && fgPid != 0) _gameViewerPid = fgPid;
+                }
+            }
+
+            return !isFgGv;
         }
 
         private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -1114,7 +1436,7 @@ namespace UUAutoPaste
                         int target = _middleKeyTargetVal;
                         _activeRemappedKey = target;
                         Interlocked.Exchange(ref _middleRemappedDown, 1);
-                        SendMappedKey((MiddleKeyTarget)target, false);
+                        EnqueueMappedKey((MiddleKeyTarget)target, false);
                         return (IntPtr)1; // swallow middle mouse down
                     }
                 }
@@ -1122,7 +1444,7 @@ namespace UUAutoPaste
                 {
                     if (Interlocked.Exchange(ref _middleRemappedDown, 0) == 1)
                     {
-                        SendMappedKey((MiddleKeyTarget)_activeRemappedKey, true);
+                        EnqueueMappedKey((MiddleKeyTarget)_activeRemappedKey, true);
                         return (IntPtr)1; // swallow middle mouse up
                     }
                 }
@@ -1130,11 +1452,15 @@ namespace UUAutoPaste
             return NativeMethods.CallNextHookEx(_mouseHookId, nCode, wParam, lParam);
         }
 
-        private void ReleaseRemappedKeyIfDown()
+        private void ReleaseRemappedKeyIfDown(bool synchronous = false)
         {
             if (Interlocked.Exchange(ref _middleRemappedDown, 0) == 1)
             {
-                SendMappedKey((MiddleKeyTarget)_activeRemappedKey, true);
+                var target = (MiddleKeyTarget)_activeRemappedKey;
+                if (synchronous || _exiting)
+                    SendMappedKey(target, true);
+                else
+                    EnqueueMappedKey(target, true);
             }
         }
 
@@ -1331,46 +1657,40 @@ namespace UUAutoPaste
             bool hasGvVirtualFile = HasGameViewerVirtualFileFormat();
             bool isEmpty = NativeMethods.CountClipboardFormats() == 0;
 
-            if (!isGameViewerOwner)
-            {
-                if (hasImage && !hasText && !hasFileDrop)
-                {
-                    Bitmap bmp;
-                    byte[] pngBytes;
-                    if (TryCaptureClipboardImage(out bmp, out pngBytes))
-                    {
-                        ClearCachedScreenshot();
-                        _cachedImage = bmp;
-                        _cachedPngBytes = pngBytes;
-                        _cachedImageTick = Environment.TickCount;
-                        _cachedImageSource = !string.IsNullOrEmpty(ownerProc) ? ownerProc : (fgProc ?? "本机");
-                        _corruptedByGameViewer = false;
-                        RefreshScreenshotRestoreFlag();
-                        Log("[截图保护] 已缓存本机截图 (" + bmp.Width + "x" + bmp.Height + " · 来源=" + _cachedImageSource + ")");
-                    }
-                }
-                else if (hasText || hasFileDrop)
-                {
-                    if (_cachedImage != null) ClearCachedScreenshot();
-                }
-                return;
-            }
-
-            // Owner is GameViewer
             if (hasText || hasFileDrop)
             {
+                _screenshotCaptureRetryTimer.Stop();
+                _screenshotCaptureRetriesLeft = 0;
                 if (_cachedImage != null) ClearCachedScreenshot();
                 return;
             }
 
             if (hasImage)
             {
-                _corruptedByGameViewer = false;
-                RefreshScreenshotRestoreFlag();
+                if (!isGameViewerOwner)
+                {
+                    string src = !string.IsNullOrEmpty(ownerProc) ? ownerProc : (fgProc ?? "本机");
+                    if (!TryCacheCurrentClipboardImage(src, 3))
+                    {
+                        // GameViewer may be briefly locking the clipboard while reading the screenshot; retry asynchronously
+                        _screenshotRetrySource = src;
+                        _screenshotCaptureRetriesLeft = 5;
+                        _screenshotCaptureRetryTimer.Stop();
+                        _screenshotCaptureRetryTimer.Start();
+                    }
+                }
+                else
+                {
+                    _corruptedByGameViewer = false;
+                    RefreshScreenshotRestoreFlag();
+                }
                 return;
             }
 
-            if (_cachedImage != null && (hasGvVirtualFile || isEmpty))
+            // Clipboard has neither standard image nor text nor file drop.
+            // Handle both explicit GameViewer owner AND null/unknown owner (e.g. after OleFlushClipboard or EmptyClipboard).
+            bool likelyGameViewerOverwrite = isGameViewerOwner || hasGvVirtualFile || (string.IsNullOrEmpty(ownerProc) && isEmpty);
+            if (_cachedImage != null && likelyGameViewerOverwrite && (hasGvVirtualFile || isEmpty || isGameViewerOwner))
             {
                 long elapsedCache = unchecked((uint)(Environment.TickCount - _cachedImageTick));
                 bool copiedInGameViewerRecently = _lastCopyInGameViewerTick != 0 &&
@@ -1389,7 +1709,7 @@ namespace UUAutoPaste
                     if (!_corruptedByGameViewer)
                     {
                         _corruptedByGameViewer = true;
-                        Log("[截图保护] 检测到 UU远程覆写了本机截图剪贴板，本机按 Ctrl+V 将自动恢复");
+                        Log("[截图保护] 检测到 UU远程覆写了本机截图剪贴板 (owner=" + (ownerProc ?? "null") + ")，本机按 Ctrl+V 将自动恢复");
                     }
                 }
                 else
@@ -1398,6 +1718,58 @@ namespace UUAutoPaste
                 }
             }
             RefreshScreenshotRestoreFlag();
+        }
+
+        private bool TryCacheCurrentClipboardImage(string source, int maxAttempts)
+        {
+            Bitmap bmp;
+            byte[] pngBytes;
+            if (TryCaptureClipboardImage(out bmp, out pngBytes, maxAttempts))
+            {
+                _screenshotCaptureRetryTimer.Stop();
+                _screenshotCaptureRetriesLeft = 0;
+                ClearCachedScreenshot();
+                _cachedImage = bmp;
+                _cachedPngBytes = pngBytes;
+                _cachedImageTick = Environment.TickCount;
+                _cachedImageSource = source;
+                _hasCachedImage = true;
+                _corruptedByGameViewer = false;
+                RefreshScreenshotRestoreFlag();
+                Log("[截图保护] 已缓存本机截图 (" + bmp.Width + "x" + bmp.Height + " · 来源=" + _cachedImageSource + ")");
+                return true;
+            }
+            return false;
+        }
+
+        private void OnScreenshotCaptureRetryTick(object sender, EventArgs e)
+        {
+            if (!_config.ProtectLocalScreenshot || _screenshotCaptureRetriesLeft <= 0)
+            {
+                _screenshotCaptureRetryTimer.Stop();
+                return;
+            }
+
+            if (NativeMethods.IsClipboardFormatAvailable(NativeMethods.CF_UNICODETEXT) ||
+                NativeMethods.IsClipboardFormatAvailable(NativeMethods.CF_HDROP) ||
+                !HasAnyStandardImageFormat())
+            {
+                _screenshotCaptureRetryTimer.Stop();
+                _screenshotCaptureRetriesLeft = 0;
+                return;
+            }
+
+            _screenshotCaptureRetriesLeft--;
+            if (TryCacheCurrentClipboardImage(_screenshotRetrySource, 2))
+            {
+                return;
+            }
+
+            if (_screenshotCaptureRetriesLeft <= 0)
+            {
+                _screenshotCaptureRetryTimer.Stop();
+                Log("[截图保护] 缓存本机截图重试失败（剪贴板持续被占用）");
+            }
         }
 
         private void RefreshScreenshotRestoreFlag()
@@ -1438,7 +1810,8 @@ namespace UUAutoPaste
 
             string ownerProc = GetProcessNameFromHwnd(NativeMethods.GetClipboardOwner());
             bool isGameViewerOwner = string.Equals(ownerProc, TargetProcessName, StringComparison.OrdinalIgnoreCase);
-            if (isGameViewerOwner && (HasGameViewerVirtualFileFormat() || NativeMethods.CountClipboardFormats() == 0))
+            bool looksOverwritten = HasGameViewerVirtualFileFormat() || NativeMethods.CountClipboardFormats() == 0;
+            if ((isGameViewerOwner || string.IsNullOrEmpty(ownerProc) || HasGameViewerVirtualFileFormat()) && looksOverwritten)
             {
                 bool copiedInGameViewerRecently = _lastCopyInGameViewerTick != 0 &&
                     unchecked((uint)(Environment.TickCount - _lastCopyInGameViewerTick)) < 4000;
@@ -1452,35 +1825,55 @@ namespace UUAutoPaste
         {
             try
             {
-                if (!ShouldRestoreScreenshotForPaste(false) || _cachedImage == null)
+                if (ShouldRestoreScreenshotForPaste(false) && _cachedImage != null)
                 {
-                    RefreshScreenshotRestoreFlag();
-                    SendPastePreservingCtrl();
-                    return;
-                }
-
-                bool restored = TryWriteCachedScreenshotToClipboard();
-                if (restored)
-                {
-                    _corruptedByGameViewer = false;
-                    RefreshScreenshotRestoreFlag();
-                    Log("[截图保护] 已恢复本机截图 (" + _cachedImage.Width + "x" + _cachedImage.Height + ") 并执行粘贴");
+                    bool restored = TryWriteCachedScreenshotToClipboard();
+                    if (restored)
+                    {
+                        _corruptedByGameViewer = false;
+                        RefreshScreenshotRestoreFlag();
+                        Log("[截图保护] 已恢复本机截图 (" + _cachedImage.Width + "x" + _cachedImage.Height + ") 并执行粘贴");
+                    }
+                    else
+                    {
+                        Log("[截图保护] 恢复剪贴板失败，回退直接发送粘贴");
+                    }
                 }
                 else
                 {
-                    Log("[截图保护] 恢复剪贴板失败，回退直接发送粘贴");
+                    RefreshScreenshotRestoreFlag();
                 }
 
-                SendPastePreservingCtrl();
+                // Dispatch key paste asynchronously after waiting briefly for Ctrl release (avoids race where user releases Ctrl mid-paste)
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        SendPasteAfterRestore();
+                    }
+                    finally
+                    {
+                        _restoringPaste = false;
+                    }
+                });
             }
-            finally
+            catch
             {
                 _restoringPaste = false;
             }
         }
 
-        private static void SendPastePreservingCtrl()
+        private static void SendPasteAfterRestore()
         {
+            // Wait up to 120ms for a normal fast Ctrl+V release; if user released Ctrl, send an atomic Ctrl+V.
+            // If user deliberately keeps holding Ctrl beyond 120ms, Ctrl is firmly held so send V only.
+            int waited = 0;
+            while (waited < 120 && (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0)
+            {
+                Thread.Sleep(15);
+                waited += 15;
+            }
+
             bool ctrlStillDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
             if (ctrlStillDown)
             {
@@ -1507,32 +1900,61 @@ namespace UUAutoPaste
                    (_cfFileContents != 0 && NativeMethods.IsClipboardFormatAvailable(_cfFileContents));
         }
 
-        private static bool TryCaptureClipboardImage(out Bitmap bmp, out byte[] pngBytes)
+        private static bool TryCaptureClipboardImage(out Bitmap bmp, out byte[] pngBytes, int maxAttempts)
         {
             bmp = null;
             pngBytes = null;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < maxAttempts; i++)
             {
                 try
                 {
                     using (Image img = Clipboard.GetImage())
                     {
-                        if (img == null) return false;
-                        bmp = new Bitmap(img);
-                        using (var ms = new MemoryStream())
+                        if (img != null)
                         {
-                            bmp.Save(ms, ImageFormat.Png);
-                            pngBytes = ms.ToArray();
+                            bmp = new Bitmap(img);
+                            using (var ms = new MemoryStream())
+                            {
+                                bmp.Save(ms, ImageFormat.Png);
+                                pngBytes = ms.ToArray();
+                            }
+                            return true;
                         }
-                        return true;
+                    }
+
+                    // Fallback: read raw PNG / image/png stream directly from IDataObject
+                    IDataObject dataObj = Clipboard.GetDataObject();
+                    if (dataObj != null)
+                    {
+                        Stream pngStream = (dataObj.GetData("PNG") as Stream) ?? (dataObj.GetData("image/png") as Stream);
+                        if (pngStream != null)
+                        {
+                            using (pngStream)
+                            using (var mem = new MemoryStream())
+                            {
+                                pngStream.CopyTo(mem);
+                                byte[] bytes = mem.ToArray();
+                                if (bytes.Length > 0)
+                                {
+                                    using (var imgMs = new MemoryStream(bytes))
+                                    using (Image decoded = Image.FromStream(imgMs))
+                                    {
+                                        bmp = new Bitmap(decoded);
+                                        pngBytes = bytes;
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 catch
                 {
                     if (bmp != null) { bmp.Dispose(); bmp = null; }
                     pngBytes = null;
-                    Thread.Sleep(20);
                 }
+
+                if (i + 1 < maxAttempts) Thread.Sleep(25);
             }
             return false;
         }
@@ -1543,7 +1965,7 @@ namespace UUAutoPaste
             _selfWritingClipboard = true;
             try
             {
-                for (int i = 0; i < 4; i++)
+                for (int i = 0; i < 6; i++)
                 {
                     try
                     {
@@ -1552,6 +1974,7 @@ namespace UUAutoPaste
                         if (_cachedPngBytes != null && _cachedPngBytes.Length > 0)
                         {
                             dataObj.SetData("PNG", false, new MemoryStream(_cachedPngBytes));
+                            dataObj.SetData("image/png", false, new MemoryStream(_cachedPngBytes));
                         }
                         Clipboard.SetDataObject(dataObj, true, 5, 15);
                         _lastSeqNum = NativeMethods.GetClipboardSequenceNumber();
@@ -1559,7 +1982,7 @@ namespace UUAutoPaste
                     }
                     catch
                     {
-                        Thread.Sleep(15);
+                        Thread.Sleep(20);
                     }
                 }
                 return false;
@@ -1580,6 +2003,7 @@ namespace UUAutoPaste
             _cachedPngBytes = null;
             _cachedImageTick = 0;
             _cachedImageSource = "";
+            _hasCachedImage = false;
             _corruptedByGameViewer = false;
             _screenshotNeedsRestoreOnLocalPaste = false;
         }
@@ -2204,7 +2628,7 @@ namespace UUAutoPaste
             _logBox.Select(start, line.Length);
             if (line.Contains("[已自动粘贴]") || line.Contains("[截图保护] 已恢复"))
                 _logBox.SelectionColor = AccentGreen;
-            else if (line.Contains("[游戏避让]") || line.Contains("[截图保护] 检测到"))
+            else if (line.Contains("[游戏避让]") || line.Contains("[截图保护] 检测到") || line.Contains("[防卡键]"))
                 _logBox.SelectionColor = AccentAmber;
             else if (line.Contains("[粘贴失败]") || line.Contains("恢复剪贴板失败"))
                 _logBox.SelectionColor = Color.FromArgb(220, 38, 38);
@@ -2678,7 +3102,9 @@ namespace UUAutoPaste
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
         public const int WM_KEYDOWN = 0x0100;
+        public const int WM_KEYUP = 0x0101;
         public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_SYSKEYUP = 0x0105;
         public const int WM_MBUTTONDOWN = 0x0207;
         public const int WM_MBUTTONUP = 0x0208;
         public const uint WM_QUIT = 0x0012;

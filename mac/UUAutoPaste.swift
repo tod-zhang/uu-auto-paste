@@ -280,7 +280,7 @@ struct LogEntry: Identifiable {
 }
 
 final class AppController: ObservableObject {
-    static let version = "v1.3.1"
+    static let version = "v1.3.3"
 
     private let settings = AppSettings()
 
